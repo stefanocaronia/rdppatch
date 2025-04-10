@@ -1,0 +1,34 @@
+﻿# Build results
+bin/
+obj/
+
+# Rider specific files
+.idea/
+.vs/
+*.sln.iml
+RdpPatch.sln.DotSettings.user
+
+# User-specific files
+*.user
+*.userosscache
+*.suo
+*.sln.docstates
+
+# Logs
+*.log
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Publish output
+*.publish/
+*.pdb
+
+# Temporary files
+*.tmp
+*.temp
+
+# Lock files
+project.lock.json
+
