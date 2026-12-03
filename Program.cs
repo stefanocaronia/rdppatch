@@ -1,5 +1,5 @@
 ﻿/*
- *  Multiple RDP Patcher v1.7 - Windows 11 Pro x64
+ *  Multiple RDP Patcher v1.8 - Windows 11 Pro x64
  */
 
 using System.Diagnostics;
@@ -11,7 +11,7 @@ namespace RdpPatch;
 
 internal static class RdpPatch
 {
-    private const string AppVersion = "1.7";
+    private const string AppVersion = "1.8";
     private const string TargetServiceName = "TermService";
     private const string AdministratorsSid = "*S-1-5-32-544";
     private static readonly TimeSpan ServiceTimeout = TimeSpan.FromSeconds(30);
