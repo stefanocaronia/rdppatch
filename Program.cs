@@ -29,9 +29,11 @@ internal static class RdpPatch
      *   - LocalOnly:  je  -> jmp  (bypasses the "local only" restriction)
      *   - SingleUser: 01  -> 00   (sets fSingleSessionPerUser = 0)
      *
-     * Older 24H2 builds (pre-9818) still use the single classic pattern listed last.
+     * Older builds still use a single classic pattern:
+     *   - SessionLimit (24H2 pre-9818) and SessionLimitPre24H2 (Windows 8.1/10/11 up
+     *     to 23H2), the latter with the jz displacement masked out.
      */
-    private sealed record BytePatch(string Id, string AppliesTo, byte[] Find, byte[] Replace);
+    private sealed record BytePatch(string Id, string AppliesTo, byte[] Find, byte[] Replace, byte[]? Mask = null);
 
     private static readonly BytePatch[] KnownPatches =
     [
@@ -57,7 +59,16 @@ internal static class RdpPatch
             "SessionLimit",
             "Windows 11 24H2 (pre-26100.9818)",
             [0x8B, 0x81, 0x38, 0x06, 0x00, 0x00, 0x39, 0x81, 0x3C, 0x06, 0x00, 0x00, 0x75],
-            [0xB8, 0x00, 0x01, 0x00, 0x00, 0x89, 0x81, 0x38, 0x06, 0x00, 0x00, 0x90, 0xEB])
+            [0xB8, 0x00, 0x01, 0x00, 0x00, 0x89, 0x81, 0x38, 0x06, 0x00, 0x00, 0x90, 0xEB]),
+
+        // Windows 8.1/10/11 pre-24H2: single classic check. The jz displacement
+        // (last 4 bytes) varies per build, hence the mask.
+        new BytePatch(
+            "SessionLimitPre24H2",
+            "Windows 8.1/10/11 (pre-24H2)",
+            [0x39, 0x81, 0x3C, 0x06, 0x00, 0x00, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00],
+            [0xB8, 0x00, 0x01, 0x00, 0x00, 0x89, 0x81, 0x38, 0x06, 0x00, 0x00, 0x90],
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00])
     ];
 
     /*
@@ -655,7 +666,9 @@ internal static class RdpPatch
 
         foreach (BytePatch patch in KnownPatches)
         {
-            List<int> find = FindPatternOccurrences(data, patch.Find);
+            List<int> find = patch.Mask is null
+                ? FindPatternOccurrences(data, patch.Find)
+                : FindPatternMasked(data, patch.Find, patch.Mask);
             if (find.Count == 1)
             {
                 results.Add(new PatchAnalysis(patch, PatchState.Compatible, find[0], 1));
