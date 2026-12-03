@@ -29,6 +29,9 @@ Thumbs.db
 *.tmp
 *.temp
 
+# Reference binaries (do not commit Windows system files)
+termsrv.dll
+
 # Lock files
 project.lock.json
 
