@@ -31,7 +31,8 @@ Concurrent sessions are capped by `SlMaxUserSessions` in `Program.cs` (default `
 
 ## Development notes
 
-Developed with the help of AI coding agents. Everything is designed, reviewed and tested by the project's human maintainer.
+Developed with the help of AI coding agents. 
+Everything is designed, reviewed and tested by the project's human maintainer.
 
 We encourage everyone to use AI for their own purposes.
 The means of production should belong to the people.

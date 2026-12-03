@@ -5,8 +5,9 @@ namespace RdpPatch;
 
 internal static class ConsoleUi
 {
-    private static readonly string[] SpinnerFrames =
-    [
+    #region Constants and Fields
+
+    private static readonly string[] spinnerFrames = [
         "=   ",
         "==  ",
         " == ",
@@ -16,25 +17,24 @@ internal static class ConsoleUi
         " == ",
         "==  "
     ];
-    private static readonly object ConsoleLock = new();
-    private static bool _useColor = true;
-    private static bool _isInteractive = true;
+
+    private static readonly object consoleLock = new();
+    private static bool useColor = true;
+    private static bool isInteractive = true;
+
+    #endregion
 
     public static void Initialize(bool disableColor = false)
     {
-        _isInteractive = !Console.IsOutputRedirected;
+        isInteractive = !Console.IsOutputRedirected;
 
         bool noColorEnv = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"));
-        _useColor = !disableColor && !noColorEnv && _isInteractive;
+        useColor = !disableColor && !noColorEnv && isInteractive;
 
-        if (_isInteractive)
-        {
-            try
-            {
+        if (isInteractive) {
+            try {
                 Console.OutputEncoding = Encoding.UTF8;
-            }
-            catch
-            {
+            } catch {
                 // Ignore if console host does not allow changing encoding.
             }
 
@@ -55,7 +55,7 @@ internal static class ConsoleUi
 
     public static void Divider()
     {
-        char ruleChar = _isInteractive ? '─' : '-';
+        char ruleChar = isInteractive ? '─' : '-';
         WriteLineColored("  " + new string(ruleChar, 56), ConsoleColor.DarkGray);
     }
 
@@ -110,8 +110,7 @@ internal static class ConsoleUi
 
     public static void ErrorDetails(string details)
     {
-        foreach (string line in details.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-        {
+        foreach (string line in details.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)) {
             WriteColored("         | ", ConsoleColor.DarkRed, useStdErr: true);
             WriteLineColored(line, ConsoleColor.Gray, useStdErr: true);
         }
@@ -121,20 +120,16 @@ internal static class ConsoleUi
     {
         var sw = Stopwatch.StartNew();
 
-        if (!_isInteractive)
-        {
+        if (!isInteractive) {
             WriteBadge(" .. ", ConsoleColor.DarkCyan);
             Console.WriteLine(label);
 
-            try
-            {
+            try {
                 await action();
                 sw.Stop();
                 WriteBadge(" OK ", ConsoleColor.Green);
                 Console.WriteLine($"{label} ({FormatElapsed(sw.Elapsed)})");
-            }
-            catch
-            {
+            } catch {
                 sw.Stop();
                 WriteBadge("FAIL", ConsoleColor.Red, useStdErr: true);
                 Console.Error.WriteLine($"{label} ({FormatElapsed(sw.Elapsed)})");
@@ -145,55 +140,49 @@ internal static class ConsoleUi
         }
 
         using var cts = new CancellationTokenSource();
-        int lastLength = 0;
+        var lastLength = 0;
 
         TrySetCursorVisible(false);
 
         Task spinnerTask = Task.Run(async () =>
         {
-            int frame = 0;
-            try
-            {
-                while (!cts.Token.IsCancellationRequested)
-                {
+            var frame = 0;
+
+            try {
+                while (!cts.Token.IsCancellationRequested) {
                     string elapsed = sw.Elapsed.TotalSeconds >= 1.0
                         ? $" ({FormatElapsed(sw.Elapsed)})"
                         : string.Empty;
 
-                    lock (ConsoleLock)
-                    {
-                        string text = $"  [{SpinnerFrames[frame]}] {label}{elapsed}";
+                    lock (consoleLock) {
+                        var text = $"  [{spinnerFrames[frame]}] {label}{elapsed}";
                         Console.Write('\r');
-                        WriteBadge(SpinnerFrames[frame], ConsoleColor.Cyan, leadingSpaces: true);
+                        WriteBadge(spinnerFrames[frame], ConsoleColor.Cyan, leadingSpaces: true);
                         WriteColored(label, ConsoleColor.Gray);
-                        if (elapsed.Length > 0)
-                        {
+
+                        if (elapsed.Length > 0) {
                             WriteColored(elapsed, ConsoleColor.DarkGray);
                         }
 
                         ClearTrailingChars(text.Length, ref lastLength);
                     }
 
-                    frame = (frame + 1) % SpinnerFrames.Length;
+                    frame = (frame + 1) % spinnerFrames.Length;
                     await Task.Delay(90, cts.Token);
                 }
-            }
-            catch (OperationCanceledException)
-            {
+            } catch (OperationCanceledException) {
                 // Expected when action finishes.
             }
         });
 
-        try
-        {
+        try {
             await action();
             sw.Stop();
             await StopSpinnerAsync(cts, spinnerTask);
 
-            lock (ConsoleLock)
-            {
-                string elapsed = $" ({FormatElapsed(sw.Elapsed)})";
-                string finalText = $"  [ OK ] {label}{elapsed}";
+            lock (consoleLock) {
+                var elapsed = $" ({FormatElapsed(sw.Elapsed)})";
+                var finalText = $"  [ OK ] {label}{elapsed}";
                 Console.Write('\r');
                 WriteBadge(" OK ", ConsoleColor.Green, leadingSpaces: true);
                 WriteColored(label, ConsoleColor.White);
@@ -201,16 +190,13 @@ internal static class ConsoleUi
                 ClearTrailingChars(finalText.Length, ref lastLength);
                 Console.WriteLine();
             }
-        }
-        catch
-        {
+        } catch {
             sw.Stop();
             await StopSpinnerAsync(cts, spinnerTask);
 
-            lock (ConsoleLock)
-            {
-                string elapsed = $" ({FormatElapsed(sw.Elapsed)})";
-                string finalText = $"  [FAIL] {label}{elapsed}";
+            lock (consoleLock) {
+                var elapsed = $" ({FormatElapsed(sw.Elapsed)})";
+                var finalText = $"  [FAIL] {label}{elapsed}";
                 Console.Write('\r');
                 WriteBadge("FAIL", ConsoleColor.Red, leadingSpaces: true);
                 WriteColored(label, ConsoleColor.Red);
@@ -220,9 +206,7 @@ internal static class ConsoleUi
             }
 
             throw;
-        }
-        finally
-        {
+        } finally {
             TrySetCursorVisible(true);
         }
     }
@@ -262,24 +246,21 @@ internal static class ConsoleUi
         TextWriter writer = useStdErr ? Console.Error : Console.Out;
         string prefix = leadingSpaces ? "  [" : "[";
 
-        if (!_useColor)
-        {
+        if (!useColor) {
             writer.Write($"{prefix}{label}] ");
             return;
         }
 
         ConsoleColor previous = Console.ForegroundColor;
-        try
-        {
+
+        try {
             Console.ForegroundColor = ConsoleColor.DarkGray;
             writer.Write(prefix);
             Console.ForegroundColor = color;
             writer.Write(label);
             Console.ForegroundColor = ConsoleColor.DarkGray;
             writer.Write("] ");
-        }
-        finally
-        {
+        } finally {
             Console.ForegroundColor = previous;
         }
     }
@@ -288,20 +269,17 @@ internal static class ConsoleUi
     {
         TextWriter writer = useStdErr ? Console.Error : Console.Out;
 
-        if (!_useColor)
-        {
+        if (!useColor) {
             writer.Write(text);
             return;
         }
 
         ConsoleColor previous = Console.ForegroundColor;
-        try
-        {
+
+        try {
             Console.ForegroundColor = color;
             writer.Write(text);
-        }
-        finally
-        {
+        } finally {
             Console.ForegroundColor = previous;
         }
     }
@@ -310,20 +288,17 @@ internal static class ConsoleUi
     {
         TextWriter writer = useStdErr ? Console.Error : Console.Out;
 
-        if (!_useColor)
-        {
+        if (!useColor) {
             writer.WriteLine(text);
             return;
         }
 
         ConsoleColor previous = Console.ForegroundColor;
-        try
-        {
+
+        try {
             Console.ForegroundColor = color;
             writer.WriteLine(text);
-        }
-        finally
-        {
+        } finally {
             Console.ForegroundColor = previous;
         }
     }
@@ -336,8 +311,7 @@ internal static class ConsoleUi
 
     private static void ClearTrailingChars(int currentLength, ref int lastLength)
     {
-        if (currentLength < lastLength)
-        {
+        if (currentLength < lastLength) {
             Console.Write(new string(' ', lastLength - currentLength));
         }
 
@@ -353,17 +327,13 @@ internal static class ConsoleUi
 
     private static void TrySetCursorVisible(bool visible)
     {
-        if (!_isInteractive)
-        {
+        if (!isInteractive) {
             return;
         }
 
-        try
-        {
+        try {
             Console.CursorVisible = visible;
-        }
-        catch
-        {
+        } catch {
             // Some terminals do not support toggling cursor visibility.
         }
     }
@@ -371,14 +341,11 @@ internal static class ConsoleUi
     private static void RestoreTerminalState()
     {
         TrySetCursorVisible(true);
-        if (_useColor)
-        {
-            try
-            {
+
+        if (useColor) {
+            try {
                 Console.ResetColor();
-            }
-            catch
-            {
+            } catch {
                 // Ignore during process teardown.
             }
         }

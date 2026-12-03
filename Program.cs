@@ -1,8 +1,4 @@
-﻿/*
- *  Multiple RDP Patcher v1.8 - Windows 11 Pro x64
- */
-
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.ServiceProcess;
@@ -11,65 +7,42 @@ namespace RdpPatch;
 
 internal static class RdpPatch
 {
+    private sealed class CommandExecutionException(string message, string details) : Exception(message)
+    {
+        public string Details { get; } = details;
+    }
+
+    #region Enums
+
+    private enum ReplaceResult
+    {
+        Installed,
+        PendingReboot
+    }
+
+    private enum PatchState
+    {
+        Missing,
+        Compatible,
+        Ambiguous,
+        AlreadyPatched
+    }
+
+    private enum SlInitState
+    {
+        Missing,
+        Compatible,
+        AlreadyPatched,
+        Ambiguous
+    }
+
+    #endregion
+
+    #region Constants and Fields
+
     private const string AppVersion = "1.8";
     private const string TargetServiceName = "TermService";
     private const string AdministratorsSid = "*S-1-5-32-544";
-    private static readonly TimeSpan ServiceTimeout = TimeSpan.FromSeconds(30);
-
-    /*
-     * termsrv.dll patch definitions. Each entry pairs a unique byte signature with
-     * its replacement (equal length). The patcher applies every entry whose signature
-     * is found exactly once, so several Windows builds are supported without any
-     * version detection: a signature either matches or it doesn't. The file version
-     * is only shown for information.
-     *
-     * Windows 11 24H2 (build 26100.9818+) split the old single "session limit" check
-     * into three separate sites:
-     *   - DefPolicy:  jne -> jmp  (bypasses the "max sessions reached" error 0xD00A0013)
-     *   - LocalOnly:  je  -> jmp  (bypasses the "local only" restriction)
-     *   - SingleUser: 01  -> 00   (sets fSingleSessionPerUser = 0)
-     *
-     * Older builds still use a single classic pattern:
-     *   - SessionLimit (24H2 pre-9818) and SessionLimitPre24H2 (Windows 8.1/10/11 up
-     *     to 23H2), the latter with the jz displacement masked out.
-     */
-    private sealed record BytePatch(string Id, string AppliesTo, byte[] Find, byte[] Replace, byte[]? Mask = null);
-
-    private static readonly BytePatch[] KnownPatches =
-    [
-        new BytePatch(
-            "DefPolicy",
-            "Windows 11 24H2 (26100.9818+)",
-            [0x44, 0x8B, 0x87, 0x3C, 0x06, 0x00, 0x00, 0x44, 0x8B, 0x8F, 0x38, 0x06, 0x00, 0x00, 0x45, 0x3B, 0xC1, 0x75],
-            [0x44, 0x8B, 0x87, 0x3C, 0x06, 0x00, 0x00, 0x44, 0x8B, 0x8F, 0x38, 0x06, 0x00, 0x00, 0x45, 0x3B, 0xC1, 0xEB]),
-
-        new BytePatch(
-            "LocalOnly",
-            "Windows 11 24H2 (26100.9818+)",
-            [0x85, 0xC0, 0x78, 0x4A, 0x83, 0x7D, 0x38, 0x00, 0x74],
-            [0x85, 0xC0, 0x78, 0x4A, 0x83, 0x7D, 0x38, 0x00, 0xEB]),
-
-        new BytePatch(
-            "SingleUser",
-            "Windows 11 24H2 (26100.9818+)",
-            [0x89, 0x7D, 0x28, 0x44, 0x8D, 0x77, 0x01, 0x44, 0x89, 0x32],
-            [0x89, 0x7D, 0x28, 0x44, 0x8D, 0x77, 0x00, 0x44, 0x89, 0x32]),
-
-        new BytePatch(
-            "SessionLimit",
-            "Windows 11 24H2 (pre-26100.9818)",
-            [0x8B, 0x81, 0x38, 0x06, 0x00, 0x00, 0x39, 0x81, 0x3C, 0x06, 0x00, 0x00, 0x75],
-            [0xB8, 0x00, 0x01, 0x00, 0x00, 0x89, 0x81, 0x38, 0x06, 0x00, 0x00, 0x90, 0xEB]),
-
-        // Windows 8.1/10/11 pre-24H2: single classic check. The jz displacement
-        // (last 4 bytes) varies per build, hence the mask.
-        new BytePatch(
-            "SessionLimitPre24H2",
-            "Windows 8.1/10/11 (pre-24H2)",
-            [0x39, 0x81, 0x3C, 0x06, 0x00, 0x00, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00],
-            [0xB8, 0x00, 0x01, 0x00, 0x00, 0x89, 0x81, 0x38, 0x06, 0x00, 0x00, 0x90],
-            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00])
-    ];
 
     /*
      * SLInit (Software Licensing) hook. Windows 24H2 gates multi-session RDP not only
@@ -85,12 +58,49 @@ internal static class RdpPatch
      * builds.
      */
     private const int SlMaxUserSessions = 4;
+    private const int MoveFileReplaceExisting = 0x1;
+    private const int MoveFileDelayUntilReboot = 0x4;
+    private static readonly TimeSpan serviceTimeout = TimeSpan.FromSeconds(30);
+
+    private static readonly BytePatch[] knownPatches = [
+        new(
+            "DefPolicy",
+            "Windows 11 24H2 (26100.9818+)",
+            [0x44, 0x8B, 0x87, 0x3C, 0x06, 0x00, 0x00, 0x44, 0x8B, 0x8F, 0x38, 0x06, 0x00, 0x00, 0x45, 0x3B, 0xC1, 0x75],
+            [0x44, 0x8B, 0x87, 0x3C, 0x06, 0x00, 0x00, 0x44, 0x8B, 0x8F, 0x38, 0x06, 0x00, 0x00, 0x45, 0x3B, 0xC1, 0xEB]),
+
+        new(
+            "LocalOnly",
+            "Windows 11 24H2 (26100.9818+)",
+            [0x85, 0xC0, 0x78, 0x4A, 0x83, 0x7D, 0x38, 0x00, 0x74],
+            [0x85, 0xC0, 0x78, 0x4A, 0x83, 0x7D, 0x38, 0x00, 0xEB]),
+
+        new(
+            "SingleUser",
+            "Windows 11 24H2 (26100.9818+)",
+            [0x89, 0x7D, 0x28, 0x44, 0x8D, 0x77, 0x01, 0x44, 0x89, 0x32],
+            [0x89, 0x7D, 0x28, 0x44, 0x8D, 0x77, 0x00, 0x44, 0x89, 0x32]),
+
+        new(
+            "SessionLimit",
+            "Windows 11 24H2 (pre-26100.9818)",
+            [0x8B, 0x81, 0x38, 0x06, 0x00, 0x00, 0x39, 0x81, 0x3C, 0x06, 0x00, 0x00, 0x75],
+            [0xB8, 0x00, 0x01, 0x00, 0x00, 0x89, 0x81, 0x38, 0x06, 0x00, 0x00, 0x90, 0xEB]),
+
+        // Windows 8.1/10/11 pre-24H2: single classic check. The jz displacement
+        // (last 4 bytes) varies per build, hence the mask.
+        new(
+            "SessionLimitPre24H2",
+            "Windows 8.1/10/11 (pre-24H2)",
+            [0x39, 0x81, 0x3C, 0x06, 0x00, 0x00, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00],
+            [0xB8, 0x00, 0x01, 0x00, 0x00, 0x89, 0x81, 0x38, 0x06, 0x00, 0x00, 0x90],
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00])
+    ];
 
     // Lazy-init wrapper around CSLQuery::Initialize:
     //   mov ebx, 0x80070057 ; jmp ; cmp [rip+disp32], ebx ; jne ; call CSLQuery::Initialize
     // The cmp's disp32 yields bInitialized, the call's rel32 yields CSLQuery::Initialize.
-    private static readonly byte[] SlInitSignature =
-    [
+    private static readonly byte[] slInitSignature = [
         0xBB, 0x57, 0x00, 0x07, 0x80,
         0xE9, 0x00, 0x00, 0x00, 0x00,
         0x39, 0x1D, 0x00, 0x00, 0x00, 0x00,
@@ -98,8 +108,7 @@ internal static class RdpPatch
         0xE8, 0x00, 0x00, 0x00, 0x00
     ];
 
-    private static readonly byte[] SlInitMask =
-    [
+    private static readonly byte[] slInitMask = [
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         0xFF, 0x00, 0xFF, 0xFF, 0xFF,
         0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF,
@@ -107,29 +116,29 @@ internal static class RdpPatch
         0xFF, 0x00, 0x00, 0x00, 0xFF
     ];
 
+    #endregion
+
     /// <summary>
-    /// Run from an elevated command line to apply the patch, or use --check to inspect termsrv.dll without changes.
+    ///     Run from an elevated command line to apply the patch, or use --check to inspect termsrv.dll without changes.
     /// </summary>
     private static async Task<int> Main(string[] args)
     {
-        bool checkOnly = false;
-        bool disableColor = false;
-        bool showHelp = false;
-        bool skipSfc = false;
+        var checkOnly = false;
+        var disableColor = false;
+        var showHelp = false;
+        var skipSfc = false;
         string? filePath = null;
         string? unknownArg = null;
 
-        foreach (string arg in args)
-        {
+        foreach (string arg in args) {
             string lower = arg.ToLowerInvariant();
-            if (lower.StartsWith("--file=", StringComparison.Ordinal))
-            {
+
+            if (lower.StartsWith("--file=", StringComparison.Ordinal)) {
                 filePath = arg["--file=".Length..];
                 continue;
             }
 
-            switch (lower)
-            {
+            switch (lower) {
                 case "--check":
                 case "-c":
                 case "--dry-run":
@@ -155,16 +164,14 @@ internal static class RdpPatch
         ConsoleUi.Initialize(disableColor);
         ConsoleUi.Banner("RdpPatch", AppVersion, "Windows 11 x64 termsrv.dll patcher");
 
-        if (unknownArg is not null)
-        {
+        if (unknownArg is not null) {
             Console.WriteLine();
             ConsoleUi.Error($"Unknown argument: {unknownArg}");
             ConsoleUi.PrintUsage();
             return 1;
         }
 
-        if (showHelp)
-        {
+        if (showHelp) {
             ConsoleUi.PrintUsage();
             return 0;
         }
@@ -176,35 +183,31 @@ internal static class RdpPatch
         // always targets the real system file (SFC/takeown/install are system ops).
         string inspectFile = checkOnly && filePath is not null ? filePath : systemFile;
 
-        if (!File.Exists(inspectFile))
-        {
+        if (!File.Exists(inspectFile)) {
             Console.WriteLine();
             ConsoleUi.Error($"File not found: {inspectFile}");
             Console.WriteLine();
             return 1;
         }
 
-        if (!checkOnly && filePath is not null)
-        {
+        if (!checkOnly && filePath is not null) {
             ConsoleUi.Warning("--file is ignored when applying; the system termsrv.dll is patched.");
         }
 
         string fileVersion = FileVersionInfo.GetVersionInfo(inspectFile).FileVersion ?? "unknown";
         bool isAdmin = IsAdministrator();
 
-        ConsoleUi.KeyValue("Target", inspectFile, ConsoleColor.White);
+        ConsoleUi.KeyValue("Target", inspectFile);
         ConsoleUi.KeyValue("Version", fileVersion, ConsoleColor.Cyan);
         ConsoleUi.KeyValue("Mode", checkOnly ? "Check (read-only)" : "Apply patch", checkOnly ? ConsoleColor.Cyan : ConsoleColor.Yellow);
         ConsoleUi.KeyValue("Privileges", isAdmin ? "Administrator" : "Standard user", isAdmin ? ConsoleColor.Green : ConsoleColor.Yellow);
         ConsoleUi.Divider();
 
-        if (checkOnly)
-        {
+        if (checkOnly) {
             return RunCheck(inspectFile, fileVersion);
         }
 
-        if (!isAdmin)
-        {
+        if (!isAdmin) {
             Console.WriteLine();
             ConsoleUi.Error("Administrator privileges are required to modify termsrv.dll.");
             ConsoleUi.Hint("Run from an elevated terminal, or use 'rdpp --check' for a read-only inspection.");
@@ -217,17 +220,14 @@ internal static class RdpPatch
         string workingFile = Path.Combine(workingPath, "termsrv.dll");
         string backupFile = Path.Combine(systemPath, "termsrv.dll.bak");
 
-        try
-        {
+        try {
             Directory.CreateDirectory(workingPath);
 
             ConsoleUi.Section(1, 5, "Restoring original termsrv.dll");
-            if (skipSfc)
-            {
+
+            if (skipSfc) {
                 ConsoleUi.Info("SFC restore skipped (--no-sfc).");
-            }
-            else
-            {
+            } else {
                 await ConsoleUi.RunWithSpinnerAsync(
                     "Running SFC scan on termsrv.dll",
                     () => ExecuteRawAsync("sfc.exe", $"/scanfile=\"{systemFile}\""));
@@ -241,35 +241,31 @@ internal static class RdpPatch
 
             byte[] fileBytes = await File.ReadAllBytesAsync(workingFile);
             List<PatchAnalysis> analysis = AnalyzePatches(fileBytes);
-            SLInitAnalysis slInit = AnalyzeSLInit(fileBytes);
+            SlInitAnalysis slInit = AnalyzeSlInit(fileBytes);
 
             // Abort on any ambiguity (byte patches or SLInit) before touching anything.
-            bool ambiguous = false;
-            foreach (PatchAnalysis a in analysis.Where(static a => a.State == PatchState.Ambiguous))
-            {
+            var ambiguous = false;
+
+            foreach (PatchAnalysis a in analysis.Where(static a => a.State == PatchState.Ambiguous)) {
                 ConsoleUi.Error($"{a.Patch.Id}: expected 1 signature match, found {a.MatchCount}. Aborting for safety.");
                 ambiguous = true;
             }
 
-            if (slInit.State == SLInitState.Ambiguous)
-            {
+            if (slInit.State == SlInitState.Ambiguous) {
                 ConsoleUi.Error($"SLInit: expected 1 target, found {slInit.MatchCount}. Aborting for safety.");
                 ambiguous = true;
             }
 
-            if (ambiguous)
-            {
+            if (ambiguous) {
                 Console.WriteLine();
                 return 1;
             }
 
-            int appliedCount = 0;
-            int alreadyCount = 0;
+            var appliedCount = 0;
+            var alreadyCount = 0;
 
-            foreach (PatchAnalysis a in analysis)
-            {
-                switch (a.State)
-                {
+            foreach (PatchAnalysis a in analysis) {
+                switch (a.State) {
                     case PatchState.Compatible:
                         a.Patch.Replace.CopyTo(fileBytes, a.Offset);
                         appliedCount++;
@@ -285,15 +281,14 @@ internal static class RdpPatch
                 }
             }
 
-            switch (slInit.State)
-            {
-                case SLInitState.Compatible:
-                    byte[] stub = BuildSLInitStub(slInit.StubOffset, slInit.GlobalsOffset);
+            switch (slInit.State) {
+                case SlInitState.Compatible:
+                    byte[] stub = BuildSlInitStub(slInit.StubOffset, slInit.GlobalsOffset);
                     stub.CopyTo(fileBytes, slInit.StubOffset);
                     appliedCount++;
                     ConsoleUi.Success($"SLInit: patched CSLQuery::Initialize at offset 0x{slInit.StubOffset:X} (max {SlMaxUserSessions} sessions).");
                     break;
-                case SLInitState.AlreadyPatched:
+                case SlInitState.AlreadyPatched:
                     alreadyCount++;
                     ConsoleUi.Success($"SLInit: already patched at offset 0x{slInit.StubOffset:X}.");
                     break;
@@ -302,16 +297,14 @@ internal static class RdpPatch
                     break;
             }
 
-            if (appliedCount == 0 && alreadyCount == 0)
-            {
+            if (appliedCount == 0 && alreadyCount == 0) {
                 ConsoleUi.Error($"Patch not applied: no known pattern found in termsrv.dll ({fileVersion}).");
                 ConsoleUi.Hint("Windows updates may change termsrv.dll byte patterns.");
                 Console.WriteLine();
                 return 1;
             }
 
-            if (appliedCount == 0)
-            {
+            if (appliedCount == 0) {
                 ConsoleUi.Success("termsrv.dll is already patched; no changes needed.");
                 Console.WriteLine();
                 return 0;
@@ -328,8 +321,7 @@ internal static class RdpPatch
                 "Granting Administrators full control",
                 () => ExecuteAsync("icacls.exe", [systemFile, "/grant", $"{AdministratorsSid}:F"]));
 
-            if (File.Exists(backupFile))
-            {
+            if (File.Exists(backupFile)) {
                 await ConsoleUi.RunWithSpinnerAsync(
                     "Preparing existing backup file",
                     async () =>
@@ -342,19 +334,16 @@ internal static class RdpPatch
 
             List<string> stoppedServices = [];
             ReplaceResult replaceResult;
-            try
-            {
+
+            try {
                 ConsoleUi.Section(4, 5, $"Stopping {TargetServiceName}");
                 stoppedServices = await StopServiceTreeAsync(TargetServiceName);
 
                 ConsoleUi.Section(5, 5, "Installing patched termsrv.dll");
                 ReportProcessesHoldingFile(systemFile);
                 replaceResult = ReplaceSystemFileWithRollback(systemFile, backupFile, workingFile);
-            }
-            finally
-            {
-                if (stoppedServices.Count > 0)
-                {
+            } finally {
+                if (stoppedServices.Count > 0) {
                     Console.WriteLine();
                     ConsoleUi.Info("Restarting stopped services...");
                     await RestartServicesAsync(stoppedServices);
@@ -367,34 +356,28 @@ internal static class RdpPatch
 
             Console.WriteLine();
             ConsoleUi.Divider();
-            if (replaceResult == ReplaceResult.PendingReboot)
-            {
+
+            if (replaceResult == ReplaceResult.PendingReboot) {
                 ConsoleUi.Success("Patch staged: reboot now to complete the installation.");
                 ConsoleUi.Hint("After rebooting, run 'rdpp --check' to verify the patch survived.");
-            }
-            else
-            {
+            } else {
                 ConsoleUi.Success("Patch applied successfully.");
                 ConsoleUi.Hint($"Backup saved to: {backupFile}");
             }
 
             Console.WriteLine();
             return 0;
-        }
-        catch (CommandExecutionException ex)
-        {
+        } catch (CommandExecutionException ex) {
             Console.WriteLine();
             ConsoleUi.Error(ex.Message);
-            if (!string.IsNullOrWhiteSpace(ex.Details))
-            {
+
+            if (!string.IsNullOrWhiteSpace(ex.Details)) {
                 ConsoleUi.ErrorDetails(ex.Details);
             }
 
             Console.WriteLine();
             return 1;
-        }
-        catch (Exception ex)
-        {
+        } catch (Exception ex) {
             Console.WriteLine();
             ConsoleUi.Error(ex.Message);
             Console.WriteLine();
@@ -405,16 +388,14 @@ internal static class RdpPatch
     private static int RunCheck(string systemFile, string fileVersion)
     {
         Console.WriteLine();
-        try
-        {
+
+        try {
             byte[] fileBytes = File.ReadAllBytes(systemFile);
             List<PatchAnalysis> analysis = AnalyzePatches(fileBytes);
-            SLInitAnalysis slInit = AnalyzeSLInit(fileBytes);
+            SlInitAnalysis slInit = AnalyzeSlInit(fileBytes);
 
-            foreach (PatchAnalysis a in analysis)
-            {
-                switch (a.State)
-                {
+            foreach (PatchAnalysis a in analysis) {
+                switch (a.State) {
                     case PatchState.Compatible:
                         ConsoleUi.Success($"{a.Patch.Id}: compatible, would patch at offset 0x{a.Offset:X}.");
                         break;
@@ -430,15 +411,14 @@ internal static class RdpPatch
                 }
             }
 
-            switch (slInit.State)
-            {
-                case SLInitState.Compatible:
+            switch (slInit.State) {
+                case SlInitState.Compatible:
                     ConsoleUi.Success($"SLInit: compatible, would patch CSLQuery::Initialize at offset 0x{slInit.StubOffset:X}.");
                     break;
-                case SLInitState.AlreadyPatched:
+                case SlInitState.AlreadyPatched:
                     ConsoleUi.Success($"SLInit: already patched at offset 0x{slInit.StubOffset:X}.");
                     break;
-                case SLInitState.Ambiguous:
+                case SlInitState.Ambiguous:
                     ConsoleUi.Warning($"SLInit: ambiguous, found {slInit.MatchCount} distinct targets.");
                     break;
                 default:
@@ -446,19 +426,18 @@ internal static class RdpPatch
                     break;
             }
 
-            bool anyCompatible = analysis.Any(static a => a.State == PatchState.Compatible) || slInit.State == SLInitState.Compatible;
-            bool anyPatched = analysis.Any(static a => a.State == PatchState.AlreadyPatched) || slInit.State == SLInitState.AlreadyPatched;
-            bool anyAmbiguous = analysis.Any(static a => a.State == PatchState.Ambiguous) || slInit.State == SLInitState.Ambiguous;
+            bool anyCompatible = analysis.Any(static a => a.State == PatchState.Compatible) || slInit.State == SlInitState.Compatible;
+            bool anyPatched = analysis.Any(static a => a.State == PatchState.AlreadyPatched) || slInit.State == SlInitState.AlreadyPatched;
+            bool anyAmbiguous = analysis.Any(static a => a.State == PatchState.Ambiguous) || slInit.State == SlInitState.Ambiguous;
 
             Console.WriteLine();
-            if (anyAmbiguous)
-            {
+
+            if (anyAmbiguous) {
                 ConsoleUi.Warning($"Inspection ambiguous for termsrv.dll ({fileVersion}).");
                 return 1;
             }
 
-            if (anyCompatible || anyPatched)
-            {
+            if (anyCompatible || anyPatched) {
                 ConsoleUi.Success($"termsrv.dll ({fileVersion}) is supported. No changes made.");
                 return 0;
             }
@@ -466,9 +445,7 @@ internal static class RdpPatch
             ConsoleUi.Error($"Incompatible: no known pattern found in termsrv.dll ({fileVersion}).");
             ConsoleUi.Hint("Windows updates may change termsrv.dll byte patterns.");
             return 1;
-        }
-        catch (Exception ex)
-        {
+        } catch (Exception ex) {
             ConsoleUi.Error($"Failed to inspect termsrv.dll: {ex.Message}");
             Console.WriteLine();
             return 1;
@@ -477,71 +454,48 @@ internal static class RdpPatch
 
     private static void ReportProcessesHoldingFile(string filePath)
     {
-        try
-        {
+        try {
             List<string> holders = [];
-            foreach (Process process in Process.GetProcesses())
-            {
-                try
-                {
-                    foreach (ProcessModule module in process.Modules)
-                    {
-                        if (string.Equals(module.FileName, filePath, StringComparison.OrdinalIgnoreCase))
-                        {
+
+            foreach (Process process in Process.GetProcesses()) {
+                try {
+                    foreach (ProcessModule module in process.Modules) {
+                        if (string.Equals(module.FileName, filePath, StringComparison.OrdinalIgnoreCase)) {
                             holders.Add($"{process.ProcessName} (PID {process.Id})");
                             break;
                         }
                     }
-                }
-                catch
-                {
+                } catch {
                     // Access denied (protected process) or process exited — skip.
                 }
             }
 
-            if (holders.Count > 0)
-            {
+            if (holders.Count > 0) {
                 ConsoleUi.Warning("termsrv.dll is still loaded by:");
-                foreach (string holder in holders)
-                {
+
+                foreach (string holder in holders) {
                     ConsoleUi.Detail(holder);
                 }
-            }
-            else
-            {
+            } else {
                 ConsoleUi.Detail("No process currently has termsrv.dll loaded.");
             }
-        }
-        catch
-        {
+        } catch {
             // Diagnostics are best-effort and never fail the patch.
         }
-    }
-
-    private enum ReplaceResult
-    {
-        Installed,
-        PendingReboot
     }
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool MoveFileEx(string existingFileName, string newFileName, int flags);
 
-    private const int MoveFileReplaceExisting = 0x1;
-    private const int MoveFileDelayUntilReboot = 0x4;
-
     private static ReplaceResult ReplaceSystemFileWithRollback(string systemFile, string backupFile, string workingFile)
     {
-        bool movedOriginal = false;
+        bool movedOriginal;
 
-        try
-        {
+        try {
             ConsoleUi.Detail($"Backing up {systemFile} -> {backupFile}");
             RetryFileOperation(() => File.Move(systemFile, backupFile, overwrite: true));
             movedOriginal = true;
-        }
-        catch (IOException)
-        {
+        } catch (IOException) {
             // Even renaming is blocked: Windows Resource Protection is actively
             // protecting termsrv.dll. Schedule a boot-time swap instead.
             ConsoleUi.Warning("Direct replacement blocked by Windows file protection.");
@@ -549,33 +503,24 @@ internal static class RdpPatch
             return ReplaceResult.PendingReboot;
         }
 
-        try
-        {
+        try {
             ConsoleUi.Detail($"Installing {workingFile} -> {systemFile}");
             RetryFileOperation(() => File.Copy(workingFile, systemFile, overwrite: true));
             ConsoleUi.Success("Replaced termsrv.dll");
             return ReplaceResult.Installed;
-        }
-        catch (IOException)
-        {
+        } catch (IOException) {
             // Windows re-created the protected file right after the rename
             // (component-store self-repair), so an immediate copy can never win.
             ConsoleUi.Warning("Windows re-created termsrv.dll (component-store self-repair).");
             QueueBootTimeReplacement(systemFile, backupFile, workingFile);
             return ReplaceResult.PendingReboot;
-        }
-        catch
-        {
+        } catch {
             // Non-sharing failure: restore the original before reporting.
-            if (movedOriginal && !File.Exists(systemFile) && File.Exists(backupFile))
-            {
-                try
-                {
+            if (movedOriginal && !File.Exists(systemFile) && File.Exists(backupFile)) {
+                try {
                     File.Move(backupFile, systemFile);
                     ConsoleUi.Warning("Rollback completed: original termsrv.dll restored.");
-                }
-                catch (Exception rollbackEx)
-                {
+                } catch (Exception rollbackEx) {
                     ConsoleUi.Error($"CRITICAL: Rollback failed ({rollbackEx.Message}). Restore manually from {backupFile}.");
                 }
             }
@@ -591,15 +536,13 @@ internal static class RdpPatch
         File.Copy(workingFile, stagedFile, overwrite: true);
         ConsoleUi.Detail($"Staged patched file: {stagedFile}");
 
-        // Queue the swap for the next boot: SMSS performs these renames before
+        // Queue the swap for the next boot: SMSS performs this renames before
         // services (and the component-store self-repair) start.
-        if (!MoveFileEx(systemFile, backupFile, MoveFileReplaceExisting | MoveFileDelayUntilReboot))
-        {
+        if (!MoveFileEx(systemFile, backupFile, MoveFileReplaceExisting | MoveFileDelayUntilReboot)) {
             throw new IOException($"Failed to schedule boot-time backup of {systemFile} (error {Marshal.GetLastWin32Error()}).");
         }
 
-        if (!MoveFileEx(stagedFile, systemFile, MoveFileReplaceExisting | MoveFileDelayUntilReboot))
-        {
+        if (!MoveFileEx(stagedFile, systemFile, MoveFileReplaceExisting | MoveFileDelayUntilReboot)) {
             throw new IOException($"Failed to schedule boot-time install of {stagedFile} (error {Marshal.GetLastWin32Error()}).");
         }
 
@@ -609,15 +552,12 @@ internal static class RdpPatch
     private static void RetryFileOperation(Action operation)
     {
         const int maxAttempts = 5;
-        for (int attempt = 1; ; attempt++)
-        {
-            try
-            {
+
+        for (var attempt = 1;; attempt++) {
+            try {
                 operation();
                 return;
-            }
-            catch (IOException) when (attempt < maxAttempts)
-            {
+            } catch (IOException) when (attempt < maxAttempts) {
                 // The RDP svchost may take a moment to release termsrv.dll after the
                 // service tree is stopped. Retry briefly before giving up.
                 Thread.Sleep(1000);
@@ -628,17 +568,17 @@ internal static class RdpPatch
     private static List<int> FindPatternOccurrences(ReadOnlySpan<byte> data, ReadOnlySpan<byte> pattern)
     {
         List<int> offsets = [];
-        if (pattern.IsEmpty || data.Length < pattern.Length)
-        {
+
+        if (pattern.IsEmpty || data.Length < pattern.Length) {
             return offsets;
         }
 
-        int start = 0;
-        while (start <= data.Length - pattern.Length)
-        {
+        var start = 0;
+
+        while (start <= data.Length - pattern.Length) {
             int relativeIndex = data[start..].IndexOf(pattern);
-            if (relativeIndex < 0)
-            {
+
+            if (relativeIndex < 0) {
                 break;
             }
 
@@ -650,35 +590,20 @@ internal static class RdpPatch
         return offsets;
     }
 
-    private enum PatchState
-    {
-        Missing,
-        Compatible,
-        Ambiguous,
-        AlreadyPatched
-    }
-
-    private sealed record PatchAnalysis(BytePatch Patch, PatchState State, int Offset, int MatchCount);
-
     private static List<PatchAnalysis> AnalyzePatches(byte[] data)
     {
         List<PatchAnalysis> results = [];
 
-        foreach (BytePatch patch in KnownPatches)
-        {
+        foreach (BytePatch patch in knownPatches) {
             List<int> find = patch.Mask is null
                 ? FindPatternOccurrences(data, patch.Find)
                 : FindPatternMasked(data, patch.Find, patch.Mask);
-            if (find.Count == 1)
-            {
+
+            if (find.Count == 1) {
                 results.Add(new PatchAnalysis(patch, PatchState.Compatible, find[0], 1));
-            }
-            else if (find.Count > 1)
-            {
+            } else if (find.Count > 1) {
                 results.Add(new PatchAnalysis(patch, PatchState.Ambiguous, find[0], find.Count));
-            }
-            else
-            {
+            } else {
                 List<int> already = FindPatternOccurrences(data, patch.Replace);
                 results.Add(already.Count > 0
                     ? new PatchAnalysis(patch, PatchState.AlreadyPatched, already[0], already.Count)
@@ -689,39 +614,27 @@ internal static class RdpPatch
         return results;
     }
 
-    private enum SLInitState
-    {
-        Missing,
-        Compatible,
-        AlreadyPatched,
-        Ambiguous
-    }
-
-    private sealed record SLInitAnalysis(SLInitState State, int StubOffset, int GlobalsOffset, int MatchCount);
-
     private static List<int> FindPatternMasked(ReadOnlySpan<byte> data, ReadOnlySpan<byte> pattern, ReadOnlySpan<byte> mask)
     {
         List<int> offsets = [];
-        if (pattern.IsEmpty || pattern.Length != mask.Length || data.Length < pattern.Length)
-        {
+
+        if (pattern.IsEmpty || pattern.Length != mask.Length || data.Length < pattern.Length) {
             return offsets;
         }
 
         int limit = data.Length - pattern.Length;
-        for (int i = 0; i <= limit; i++)
-        {
-            bool match = true;
-            for (int j = 0; j < pattern.Length; j++)
-            {
-                if (mask[j] != 0 && data[i + j] != pattern[j])
-                {
+
+        for (var i = 0; i <= limit; i++) {
+            var match = true;
+
+            for (var j = 0; j < pattern.Length; j++) {
+                if (mask[j] != 0 && data[i + j] != pattern[j]) {
                     match = false;
                     break;
                 }
             }
 
-            if (match)
-            {
+            if (match) {
                 offsets.Add(i);
             }
         }
@@ -729,42 +642,39 @@ internal static class RdpPatch
         return offsets;
     }
 
-    private static SLInitAnalysis AnalyzeSLInit(byte[] data)
+    private static SlInitAnalysis AnalyzeSlInit(byte[] data)
     {
-        List<int> matches = FindPatternMasked(data, SlInitSignature, SlInitMask);
-        if (matches.Count == 0)
-        {
-            return new SLInitAnalysis(SLInitState.Missing, -1, -1, 0);
+        List<int> matches = FindPatternMasked(data, slInitSignature, slInitMask);
+
+        if (matches.Count == 0) {
+            return new SlInitAnalysis(SlInitState.Missing, -1, -1, 0);
         }
 
         // Resolve every match and keep only distinct targets. Several wrappers may
         // share the same CSLQuery::Initialize / bInitialized pair, which is fine; only
         // genuinely different resolved targets are ambiguous.
         var targets = new HashSet<(int Stub, int Globals)>();
-        foreach (int signatureOffset in matches)
-        {
+
+        foreach (int signatureOffset in matches) {
             // cmp [rip+disp32], ebx (6 bytes at signature+10): RIP base is the following byte.
-            int disp32 = BitConverter.ToInt32(data, signatureOffset + 12);
-            int globalsOffset = signatureOffset + 16 + disp32;   // bInitialized RVA
+            var disp32 = BitConverter.ToInt32(data, signatureOffset + 12);
+            int globalsOffset = signatureOffset + 16 + disp32; // bInitialized RVA
 
             // call rel32 (5 bytes at signature+18): RIP base is the following byte.
-            int rel32 = BitConverter.ToInt32(data, signatureOffset + 19);
-            int stubOffset = signatureOffset + 23 + rel32;        // CSLQuery::Initialize RVA
+            var rel32 = BitConverter.ToInt32(data, signatureOffset + 19);
+            int stubOffset = signatureOffset + 23 + rel32; // CSLQuery::Initialize RVA
 
-            if (stubOffset >= 0 && stubOffset + 2 <= data.Length && globalsOffset >= 0)
-            {
+            if (stubOffset >= 0 && stubOffset + 2 <= data.Length && globalsOffset >= 0) {
                 targets.Add((stubOffset, globalsOffset));
             }
         }
 
-        if (targets.Count == 0)
-        {
-            return new SLInitAnalysis(SLInitState.Missing, -1, -1, 0);
+        if (targets.Count == 0) {
+            return new SlInitAnalysis(SlInitState.Missing, -1, -1, 0);
         }
 
-        if (targets.Count > 1)
-        {
-            return new SLInitAnalysis(SLInitState.Ambiguous, -1, -1, targets.Count);
+        if (targets.Count > 1) {
+            return new SlInitAnalysis(SlInitState.Ambiguous, -1, -1, targets.Count);
         }
 
         (int stub, int globals) = targets.First();
@@ -772,34 +682,33 @@ internal static class RdpPatch
         // Original function begins with "push rdi" (0x40); our stub begins with
         // "mov dword ptr [rip+disp32], imm32" (0xC7 0x05).
         bool alreadyPatched = data[stub] == 0xC7 && data[stub + 1] == 0x05;
-        return new SLInitAnalysis(
-            alreadyPatched ? SLInitState.AlreadyPatched : SLInitState.Compatible,
+        return new SlInitAnalysis(
+            alreadyPatched ? SlInitState.AlreadyPatched : SlInitState.Compatible,
             stub,
             globals,
             1);
     }
 
-    private static byte[] BuildSLInitStub(int stubOffset, int globalsOffset)
+    private static byte[] BuildSlInitStub(int stubOffset, int globalsOffset)
     {
         // (offset relative to bInitialized, value) — mirrors the rdpwrap "-SLInit" layout.
-        (int Offset, uint Value)[] writes =
-        [
-            (0x00, 1),                          // bInitialized
-            (0x04, 1),                          // bServerSku
-            (0x08, (uint)SlMaxUserSessions),    // lMaxUserSessions
-            (0x10, 1),                          // bAppServerAllowed
-            (0x1C, 1),                          // bRemoteConnAllowed
-            (0x20, 1),                          // bMultimonAllowed
-            (0x28, 0),                          // ulMaxDebugSessions
-            (0x2C, 1)                           // bFUSEnabled
+        (int Offset, uint Value)[] writes = [
+            (0x00, 1), // bInitialized
+            (0x04, 1), // bServerSku
+            (0x08, SlMaxUserSessions), // lMaxUserSessions
+            (0x10, 1), // bAppServerAllowed
+            (0x1C, 1), // bRemoteConnAllowed
+            (0x20, 1), // bMultimonAllowed
+            (0x28, 0), // ulMaxDebugSessions
+            (0x2C, 1) // bFUSEnabled
         ];
 
         // Each write: mov dword ptr [rip+disp32], imm32  =>  C7 05 disp32 imm32  (10 bytes).
         // Offsets are RVAs, which equal file offsets in this DLL's sections.
         var stub = new List<byte>(writes.Length * 10 + 3);
-        int position = 0;
-        foreach ((int offset, uint value) in writes)
-        {
+        var position = 0;
+
+        foreach ((int offset, uint value) in writes) {
             int targetRva = globalsOffset + offset;
             int nextInstructionRva = stubOffset + position + 10;
             int disp32 = targetRva - nextInstructionRva;
@@ -828,26 +737,21 @@ internal static class RdpPatch
 
         void Collect(string name)
         {
-            if (!visited.Add(name))
-            {
+            if (!visited.Add(name)) {
                 return;
             }
 
             tree.Add(name);
 
-            try
-            {
+            try {
                 using var controller = new ServiceController(name);
-                foreach (ServiceController dependent in controller.DependentServices)
-                {
-                    using (dependent)
-                    {
+
+                foreach (ServiceController dependent in controller.DependentServices) {
+                    using (dependent) {
                         Collect(dependent.ServiceName);
                     }
                 }
-            }
-            catch (InvalidOperationException)
-            {
+            } catch (InvalidOperationException) {
                 // Service disappeared mid-enumeration; ignore.
             }
         }
@@ -856,10 +760,9 @@ internal static class RdpPatch
 
         // Stop dependents first (reverse order), then the target service itself.
         List<string> stoppedOrder = [];
-        for (int i = tree.Count - 1; i >= 0; i--)
-        {
-            if (await StopServiceIfRunningAsync(tree[i]))
-            {
+
+        for (int i = tree.Count - 1; i >= 0; i--) {
+            if (await StopServiceIfRunningAsync(tree[i])) {
                 stoppedOrder.Add(tree[i]);
             }
         }
@@ -870,30 +773,26 @@ internal static class RdpPatch
     private static async Task<bool> StopServiceIfRunningAsync(string name)
     {
         ServiceControllerStatus status;
-        try
-        {
+
+        try {
             using var probe = new ServiceController(name);
             status = probe.Status;
-        }
-        catch (InvalidOperationException)
-        {
+        } catch (InvalidOperationException) {
             return false;
         }
 
-        if (status == ServiceControllerStatus.Stopped)
-        {
+        if (status == ServiceControllerStatus.Stopped) {
             ConsoleUi.Detail($"Service '{name}' is already stopped");
             return false;
         }
 
-        if (status == ServiceControllerStatus.StopPending)
-        {
+        if (status == ServiceControllerStatus.StopPending) {
             await ConsoleUi.RunWithSpinnerAsync(
                 $"Waiting for service '{name}' to stop",
                 () => Task.Run(() =>
                 {
                     using var controller = new ServiceController(name);
-                    controller.WaitForStatus(ServiceControllerStatus.Stopped, ServiceTimeout);
+                    controller.WaitForStatus(ServiceControllerStatus.Stopped, serviceTimeout);
                 }));
             return true;
         }
@@ -906,7 +805,7 @@ internal static class RdpPatch
             {
                 using var controller = new ServiceController(name);
                 controller.Stop();
-                controller.WaitForStatus(ServiceControllerStatus.Stopped, ServiceTimeout);
+                controller.WaitForStatus(ServiceControllerStatus.Stopped, serviceTimeout);
             }));
 
         return true;
@@ -914,25 +813,22 @@ internal static class RdpPatch
 
     private static async Task RestartServicesAsync(List<string> stoppedOrder)
     {
-        for (int i = stoppedOrder.Count - 1; i >= 0; i--)
-        {
+        for (int i = stoppedOrder.Count - 1; i >= 0; i--) {
             string name = stoppedOrder[i];
-            try
-            {
+
+            try {
                 using var service = new ServiceController(name);
-                if (service.Status != ServiceControllerStatus.Running)
-                {
+
+                if (service.Status != ServiceControllerStatus.Running) {
                     await ConsoleUi.RunWithSpinnerAsync(
                         $"Starting service '{name}'",
                         () => Task.Run(() =>
                         {
                             service.Start();
-                            service.WaitForStatus(ServiceControllerStatus.Running, ServiceTimeout);
+                            service.WaitForStatus(ServiceControllerStatus.Running, serviceTimeout);
                         }));
                 }
-            }
-            catch (Exception ex)
-            {
+            } catch (Exception ex) {
                 ConsoleUi.Warning($"Failed to restart service '{name}': {ex.Message}");
             }
         }
@@ -940,11 +836,10 @@ internal static class RdpPatch
 
     private static async Task EnsureServiceRunningAsync(string serviceName)
     {
-        try
-        {
+        try {
             using var service = new ServiceController(serviceName);
-            if (service.Status == ServiceControllerStatus.Running)
-            {
+
+            if (service.Status == ServiceControllerStatus.Running) {
                 return;
             }
 
@@ -953,11 +848,9 @@ internal static class RdpPatch
                 () => Task.Run(() =>
                 {
                     service.Start();
-                    service.WaitForStatus(ServiceControllerStatus.Running, ServiceTimeout);
+                    service.WaitForStatus(ServiceControllerStatus.Running, serviceTimeout);
                 }));
-        }
-        catch (Exception ex)
-        {
+        } catch (Exception ex) {
             ConsoleUi.Warning($"Failed to start service '{serviceName}': {ex.Message}");
         }
     }
@@ -966,8 +859,7 @@ internal static class RdpPatch
     {
         return ExecuteCoreAsync(fileName, psi =>
         {
-            foreach (string arg in arguments)
-            {
+            foreach (string arg in arguments) {
                 psi.ArgumentList.Add(arg);
             }
         });
@@ -988,8 +880,7 @@ internal static class RdpPatch
         process.StartInfo.UseShellExecute = false;
         configureArgs(process.StartInfo);
 
-        if (!process.Start())
-        {
+        if (!process.Start()) {
             throw new InvalidOperationException($"Failed to start process '{fileName}'.");
         }
 
@@ -1002,8 +893,7 @@ internal static class RdpPatch
         string stdout = SanitizeOutput(await stdoutTask);
         string stderr = SanitizeOutput(await stderrTask);
 
-        if (process.ExitCode != 0)
-        {
+        if (process.ExitCode != 0) {
             string details = string.Join(
                 Environment.NewLine,
                 new[] { stderr, stdout }.Where(static s => !string.IsNullOrWhiteSpace(s)));
@@ -1027,8 +917,26 @@ internal static class RdpPatch
         return principal.IsInRole(WindowsBuiltInRole.Administrator);
     }
 
-    private sealed class CommandExecutionException(string message, string details) : Exception(message)
-    {
-        public string Details { get; } = details;
-    }
+    /*
+     * termsrv.dll patch definitions. Each entry pairs a unique byte signature with
+     * its replacement (equal length). The patcher applies every entry whose signature
+     * is found exactly once, so several Windows builds are supported without any
+     * version detection: a signature either matches or it doesn't. The file version
+     * is only shown for information.
+     *
+     * Windows 11 24H2 (build 26100.9818+) split the old single "session limit" check
+     * into three separate sites:
+     *   - DefPolicy:  jne -> jmp  (bypasses the "max sessions reached" error 0xD00A0013)
+     *   - LocalOnly:  je  -> jmp  (bypasses the "local only" restriction)
+     *   - SingleUser: 01  -> 00   (sets fSingleSessionPerUser = 0)
+     *
+     * Older builds still use a single classic pattern:
+     *   - SessionLimit (24H2 pre-9818) and SessionLimitPre24H2 (Windows 8.1/10/11 up
+     *     to 23H2), the latter with the jz displacement masked out.
+     */
+    private sealed record BytePatch(string Id, string AppliesTo, byte[] Find, byte[] Replace, byte[]? Mask = null);
+
+    private sealed record PatchAnalysis(BytePatch Patch, PatchState State, int Offset, int MatchCount);
+
+    private sealed record SlInitAnalysis(SlInitState State, int StubOffset, int GlobalsOffset, int MatchCount);
 }
